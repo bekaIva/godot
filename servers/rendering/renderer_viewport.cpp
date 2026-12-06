@@ -159,15 +159,43 @@ void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {
 				WARN_PRINT_ONCE("MetalFX and FSR upscaling are not supported in the Compatibility renderer. Falling back to bilinear scaling.");
 			}
 
-			if ((scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_FSR || scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_FSR2 || scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL) && OS::get_singleton()->get_current_rendering_method() == "mobile") {
+			if ((scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_FSR || scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_FSR2 || scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL || scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_XESS || scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_DLSS) && OS::get_singleton()->get_current_rendering_method() == "mobile") {
 				scaling_3d_mode = RSE::VIEWPORT_SCALING_3D_MODE_BILINEAR;
 				scaling_type = RSE::scaling_3d_mode_type(scaling_3d_mode);
-				WARN_PRINT_ONCE("MetalFX temporal and FSR upscaling are not supported in the Mobile renderer. Falling back to bilinear scaling.");
+				WARN_PRINT_ONCE("MetalFX temporal, XeSS, DLSS and FSR upscaling are not supported in the Mobile renderer. Falling back to bilinear scaling.");
 			}
+			// Snapdragon GSR is a fragment shader, so the Mobile renderer draws it too.
 
 			RenderingServerEnums::ViewportMSAA msaa_3d = p_viewport->msaa_3d;
 
 #ifdef RD_ENABLED
+			if (scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_XESS) {
+				if (!RD::get_singleton()->has_feature(RD::SUPPORTS_XESS)) {
+					scaling_3d_mode = RSE::VIEWPORT_SCALING_3D_MODE_FSR2;
+					WARN_PRINT_ONCE("XeSS upscaling is not available (it needs Windows x86_64 with Direct3D 12 or Vulkan, libxess.dll beside the executable and a GPU XeSS supports). Falling back to FSR 2 scaling.");
+				} else if (scaling_3d_scale < (1.0 / 3.0 - EPSILON)) {
+					// XeSS's Ultra Performance preset is its largest step (3x).
+					scaling_3d_mode = RSE::VIEWPORT_SCALING_3D_MODE_FSR2;
+					WARN_PRINT_ONCE("XeSS upscaling scale must be at least 1/3. Falling back to FSR 2 scaling.");
+				}
+				scaling_type = RSE::scaling_3d_mode_type(scaling_3d_mode);
+			}
+
+			if (scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_DLSS) {
+				if (!RD::get_singleton()->has_feature(RD::SUPPORTS_DLSS)) {
+					// DLSS needs an NVIDIA RTX GPU, the Vulkan or Direct3D 12 driver,
+					// and NGX: built in with NVIDIA's DLSS SDK (Linux) or the
+					// patina_ngx.dll bridge (Windows).
+					scaling_3d_mode = RSE::VIEWPORT_SCALING_3D_MODE_FSR2;
+					WARN_PRINT_ONCE("DLSS is not supported by the current renderer, hardware or engine build. Falling back to FSR 2 scaling.");
+				} else if (scaling_3d_scale < (1.0 / 3.0 - EPSILON)) {
+					// Below DLSS Ultra Performance's third of the resolution.
+					scaling_3d_mode = RSE::VIEWPORT_SCALING_3D_MODE_FSR2;
+					WARN_PRINT_ONCE("DLSS takes a 3D resolution scale of 1/3 or more. Falling back to FSR 2 scaling.");
+				}
+				scaling_type = RSE::scaling_3d_mode_type(scaling_3d_mode);
+			}
+
 			if (scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL && !RD::get_singleton()->has_feature(RD::SUPPORTS_METALFX_TEMPORAL)) {
 				if (RD::get_singleton()->has_feature(RD::SUPPORTS_METALFX_SPATIAL)) {
 					// Prefer MetalFX spatial if it is supported, which will be much more efficient than FSR2,
@@ -230,7 +258,7 @@ void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {
 			if (use_taa && scaling_type == RSE::VIEWPORT_SCALING_3D_TYPE_TEMPORAL) {
 				// Temporal upscalers can't be used with TAA.
 				// Turn it off and prefer using the temporal upscaler.
-				WARN_PRINT_ONCE("FSR 2 or MetalFX Temporal is not compatible with TAA. Disabling TAA internally.");
+				WARN_PRINT_ONCE("FSR 2, MetalFX Temporal or DLSS is not compatible with TAA. Disabling TAA internally.");
 				use_taa = false;
 			}
 
@@ -253,6 +281,9 @@ void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {
 				case RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL:
 				case RSE::VIEWPORT_SCALING_3D_MODE_FSR:
 				case RSE::VIEWPORT_SCALING_3D_MODE_FSR2:
+				case RSE::VIEWPORT_SCALING_3D_MODE_XESS:
+				case RSE::VIEWPORT_SCALING_3D_MODE_DLSS:
+				case RSE::VIEWPORT_SCALING_3D_MODE_GSR:
 					target_width = p_viewport->size.width;
 					target_height = p_viewport->size.height;
 					render_width = MAX(target_width * scaling_3d_scale, 1.0); // target_width / (target_width * scaling)
@@ -279,7 +310,7 @@ void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {
 			uint32_t jitter_phase_count = 0;
 			if (scaling_type == RSE::VIEWPORT_SCALING_3D_TYPE_TEMPORAL) {
 				// Implementation has been copied from ffxFsr2GetJitterPhaseCount.
-				// Also used for MetalFX Temporal scaling.
+				// Also used for MetalFX Temporal and XeSS (whose guide asks for the same length).
 				jitter_phase_count = uint32_t(8.0f * std::pow(float(target_width) / render_width, 2.0f));
 			} else if (use_taa) {
 				// Default jitter count for TAA.
@@ -1062,6 +1093,14 @@ void RendererViewport::viewport_set_scaling_3d_mode(RID p_viewport, RSE::Viewpor
 		}
 		if (p_mode == RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL) {
 			WARN_PRINT_ONCE_ED("MetalFX Temporal 3D scaling is only available when using the Forward+ renderer.");
+			return;
+		}
+		if (p_mode == RSE::VIEWPORT_SCALING_3D_MODE_XESS) {
+			WARN_PRINT_ONCE_ED("XeSS 3D scaling is only available when using the Forward+ renderer.");
+			return;
+		}
+		if (p_mode == RSE::VIEWPORT_SCALING_3D_MODE_DLSS) {
+			WARN_PRINT_ONCE_ED("DLSS 3D scaling is only available when using the Forward+ renderer.");
 			return;
 		}
 	}

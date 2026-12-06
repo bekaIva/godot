@@ -34,7 +34,15 @@
 #include "core/config/project_settings.h"
 #include "core/os/os.h"
 #include "core/templates/fixed_vector.h"
+#ifdef DLSS_ENABLED
+#include "drivers/ngx/ngx_library.h"
+#endif
 #include "drivers/vulkan/vulkan_hooks.h"
+#ifdef XESS_ENABLED
+#include "drivers/xess/xess_library.h"
+
+#include <xess_vk.h>
+#endif
 
 #include <thirdparty/misc/smolv.h>
 
@@ -629,6 +637,25 @@ Error RenderingDeviceDriverVulkan::_initialize_device_extensions() {
 
 	_register_requested_device_extension(VK_KHR_DRIVER_PROPERTIES_EXTENSION_NAME, false);
 
+#ifdef XESS_ENABLED
+	_xess_register_device_extensions();
+#endif
+
+#ifdef DLSS_ENABLED
+	// What NVIDIA's NGX needs for DLSS (nothing on other GPUs).
+	ngx_device_extensions.clear();
+	VkPhysicalDeviceProperties ngx_device_properties = {};
+	vkGetPhysicalDeviceProperties(physical_device, &ngx_device_properties);
+	if (ngx_device_properties.vendorID == RenderingContextDriver::Vendor::VENDOR_NVIDIA) {
+		NGXLibrary::get_vulkan_device_extensions(context_driver->instance_get(), physical_device, ngx_device_extensions);
+	}
+	for (const CharString &extension : ngx_device_extensions) {
+		if (!requested_device_extensions.has(extension)) {
+			_register_requested_device_extension(extension, false);
+		}
+	}
+#endif
+
 	uint32_t device_extension_count = 0;
 	VkResult err = vkEnumerateDeviceExtensionProperties(physical_device, nullptr, &device_extension_count, nullptr);
 	ERR_FAIL_COND_V_MSG(err != VK_SUCCESS, ERR_CANT_CREATE, vformat("Couldn't get Vulkan device extension count (VkResult error %d).", err));
@@ -888,6 +915,16 @@ Error RenderingDeviceDriverVulkan::_check_device_features() {
 	VK_DEVICEFEATURE_ENABLE_IF(shaderFloat64);
 	VK_DEVICEFEATURE_ENABLE_IF(shaderInt64);
 	VK_DEVICEFEATURE_ENABLE_IF(shaderInt16);
+#ifdef XESS_ENABLED
+	{
+		const VkBool32 *wanted = (const VkBool32 *)&xess_core_features;
+		const VkBool32 *supported = (const VkBool32 *)&physical_device_features;
+		VkBool32 *requested = (VkBool32 *)&requested_device_features;
+		for (uint32_t i = 0; i < sizeof(VkPhysicalDeviceFeatures) / sizeof(VkBool32); i++) {
+			requested[i] = requested[i] || (wanted[i] && supported[i]);
+		}
+	}
+#endif
 	VK_DEVICEFEATURE_ENABLE_IF(shaderResourceMinLod);
 	VK_DEVICEFEATURE_ENABLE_IF(variableMultisampleRate);
 
@@ -1032,11 +1069,30 @@ Error RenderingDeviceDriverVulkan::_check_device_capabilities() {
 			ray_query_features.pNext = next_features;
 			next_features = &ray_query_features;
 		}
+#ifdef XESS_ENABLED
+		VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT mutable_descriptor_type_features = {};
+		if (xess_wants_mutable_descriptor_type && enabled_device_extension_names.has(VK_EXT_MUTABLE_DESCRIPTOR_TYPE_EXTENSION_NAME)) {
+			mutable_descriptor_type_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT;
+			mutable_descriptor_type_features.pNext = next_features;
+			next_features = &mutable_descriptor_type_features;
+		}
+		VkPhysicalDeviceShaderIntegerDotProductFeaturesKHR integer_dot_product_features = {};
+		if (xess_wants_integer_dot_product && enabled_device_extension_names.has(VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME)) {
+			integer_dot_product_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES_KHR;
+			integer_dot_product_features.pNext = next_features;
+			next_features = &integer_dot_product_features;
+		}
+#endif
 
 		VkPhysicalDeviceFeatures2 device_features_2 = {};
 		device_features_2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
 		device_features_2.pNext = next_features;
 		functions.GetPhysicalDeviceFeatures2(physical_device, &device_features_2);
+
+#ifdef XESS_ENABLED
+		xess_mutable_descriptor_type = mutable_descriptor_type_features.mutableDescriptorType;
+		xess_integer_dot_product = integer_dot_product_features.shaderIntegerDotProduct;
+#endif
 
 		if (use_1_2_features) {
 #ifdef MACOS_ENABLED
@@ -1522,6 +1578,23 @@ Error RenderingDeviceDriverVulkan::_initialize_device(const LocalVector<VkDevice
 		}
 	}
 
+#ifdef XESS_ENABLED
+	VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT mutable_descriptor_type_features = {};
+	if (xess_mutable_descriptor_type) {
+		mutable_descriptor_type_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT;
+		mutable_descriptor_type_features.pNext = create_info_next;
+		mutable_descriptor_type_features.mutableDescriptorType = VK_TRUE;
+		create_info_next = &mutable_descriptor_type_features;
+	}
+	VkPhysicalDeviceShaderIntegerDotProductFeaturesKHR integer_dot_product_features = {};
+	if (xess_integer_dot_product) {
+		integer_dot_product_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES_KHR;
+		integer_dot_product_features.pNext = create_info_next;
+		integer_dot_product_features.shaderIntegerDotProduct = VK_TRUE;
+		create_info_next = &integer_dot_product_features;
+	}
+#endif
+
 	VkDeviceCreateInfo create_info = {};
 	create_info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
 	create_info.pNext = create_info_next;
@@ -1951,6 +2024,21 @@ Error RenderingDeviceDriverVulkan::initialize(uint32_t p_device_index, uint32_t 
 
 	pipeline_statistics.file_access->store_csv_line({ "name", "hash", "stage", "spec", "glslang", "re-spirv", "time" });
 	pipeline_statistics.file_access->flush();
+#endif
+
+#ifdef DLSS_ENABLED
+	if (!ngx_device_extensions.is_empty()) {
+		bool ngx_extensions_enabled = true;
+		for (const CharString &extension : ngx_device_extensions) {
+			if (!enabled_device_extension_names.has(extension)) {
+				print_verbose(String("NGX: Vulkan device extension ") + String::utf8(extension) + String(" is missing; DLSS is not available."));
+				ngx_extensions_enabled = false;
+			}
+		}
+		if (ngx_extensions_enabled) {
+			NGXLibrary::initialize_vulkan(context_driver->instance_get(), physical_device, vk_device, (void *)vkGetInstanceProcAddr, (void *)vkGetDeviceProcAddr);
+		}
+	}
 #endif
 
 	return OK;
@@ -2984,7 +3072,19 @@ void RenderingDeviceDriverVulkan::command_pipeline_barrier(
 		VectorView<BufferBarrier> p_buffer_barriers,
 		VectorView<TextureBarrier> p_texture_barriers,
 		VectorView<AccelerationStructureBarrier> p_acceleration_structure_barriers) {
-	VkMemoryBarrier *vk_memory_barriers = ALLOCA_ARRAY(VkMemoryBarrier, p_memory_barriers.size());
+	// The barrier arrays live on the heap, not the stack (as in the D3D12 driver): one group can hold
+	// a barrier for every buffer written in a frame, e.g. about 50,000 when a map's instancer fills its
+	// MultiMesh cells at once (2.8 MB), which overflowed the 1 MB stack of Android's render thread.
+	thread_local LocalVector<VkMemoryBarrier> memory_barrier_storage;
+	thread_local LocalVector<VkBufferMemoryBarrier> buffer_barrier_storage;
+	thread_local LocalVector<VkImageMemoryBarrier> image_barrier_storage;
+	thread_local LocalVector<VkBufferMemoryBarrier> accel_barrier_storage;
+	memory_barrier_storage.resize(p_memory_barriers.size());
+	buffer_barrier_storage.resize(p_buffer_barriers.size());
+	image_barrier_storage.resize(p_texture_barriers.size());
+	accel_barrier_storage.resize(p_acceleration_structure_barriers.size());
+
+	VkMemoryBarrier *vk_memory_barriers = memory_barrier_storage.ptr();
 	for (uint32_t i = 0; i < p_memory_barriers.size(); i++) {
 		vk_memory_barriers[i] = {};
 		vk_memory_barriers[i].sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
@@ -2992,7 +3092,7 @@ void RenderingDeviceDriverVulkan::command_pipeline_barrier(
 		vk_memory_barriers[i].dstAccessMask = _rd_to_vk_access_flags(p_memory_barriers[i].dst_access) & ~VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
 	}
 
-	VkBufferMemoryBarrier *vk_buffer_barriers = ALLOCA_ARRAY(VkBufferMemoryBarrier, p_buffer_barriers.size());
+	VkBufferMemoryBarrier *vk_buffer_barriers = buffer_barrier_storage.ptr();
 	for (uint32_t i = 0; i < p_buffer_barriers.size(); i++) {
 		vk_buffer_barriers[i] = {};
 		vk_buffer_barriers[i].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
@@ -3005,7 +3105,7 @@ void RenderingDeviceDriverVulkan::command_pipeline_barrier(
 		vk_buffer_barriers[i].size = p_buffer_barriers[i].size;
 	}
 
-	VkImageMemoryBarrier *vk_image_barriers = ALLOCA_ARRAY(VkImageMemoryBarrier, p_texture_barriers.size());
+	VkImageMemoryBarrier *vk_image_barriers = image_barrier_storage.ptr();
 	for (uint32_t i = 0; i < p_texture_barriers.size(); i++) {
 		const TextureInfo *tex_info = (const TextureInfo *)p_texture_barriers[i].texture.id;
 		vk_image_barriers[i] = {};
@@ -3029,7 +3129,7 @@ void RenderingDeviceDriverVulkan::command_pipeline_barrier(
 	VkPipelineStageFlags accel_src_stages = src_stage_flags;
 	VkPipelineStageFlags accel_dst_stages = dst_stage_flags;
 
-	VkBufferMemoryBarrier *vk_accel_barriers = ALLOCA_ARRAY(VkBufferMemoryBarrier, p_acceleration_structure_barriers.size());
+	VkBufferMemoryBarrier *vk_accel_barriers = accel_barrier_storage.ptr();
 	for (uint32_t i = 0; i < p_acceleration_structure_barriers.size(); i++) {
 		VkAccessFlags src_access = _rd_to_vk_access_flags(p_acceleration_structure_barriers[i].src_access);
 		VkAccessFlags dst_access = _rd_to_vk_access_flags(p_acceleration_structure_barriers[i].dst_access);
@@ -7233,6 +7333,216 @@ inline String RenderingDeviceDriverVulkan::get_vulkan_result(VkResult err) {
 	return itos(err);
 }
 
+/**************/
+/**** XESS ****/
+/**************/
+
+#ifdef XESS_ENABLED
+
+static struct {
+	decltype(&xessVKGetRequiredDeviceExtensions) GetRequiredDeviceExtensions = nullptr;
+	decltype(&xessVKGetRequiredDeviceFeatures) GetRequiredDeviceFeatures = nullptr;
+	decltype(&xessVKCreateContext) CreateContext = nullptr;
+	decltype(&xessVKInit) Init = nullptr;
+	decltype(&xessVKExecute) Execute = nullptr;
+} xess_vk;
+
+void RenderingDeviceDriverVulkan::_xess_register_device_extensions() {
+	XeSSLibrary &lib = XeSSLibrary::get();
+	if (!context_driver->is_xess_ready() || !lib.get_proc(xess_vk.GetRequiredDeviceExtensions, "xessVKGetRequiredDeviceExtensions") || !lib.get_proc(xess_vk.GetRequiredDeviceFeatures, "xessVKGetRequiredDeviceFeatures") || !lib.get_proc(xess_vk.CreateContext, "xessVKCreateContext") || !lib.get_proc(xess_vk.Init, "xessVKInit") || !lib.get_proc(xess_vk.Execute, "xessVKExecute")) {
+		return;
+	}
+
+	uint32_t count = 0;
+	const char *const *names = nullptr;
+	xess_result_t result = xess_vk.GetRequiredDeviceExtensions(context_driver->instance_get(), physical_device, &count, &names);
+	if (result != XESS_RESULT_SUCCESS) {
+		print_verbose(vformat("XeSS: no Vulkan device extensions for it (%s).", XeSSLibrary::result_to_string(result)));
+		return;
+	}
+	for (uint32_t i = 0; i < count; i++) {
+		CharString name(names[i]);
+		xess_device_extensions.push_back(name);
+		if (!requested_device_extensions.has(name)) {
+			_register_requested_device_extension(name, false);
+		}
+	}
+
+	// The features XeSS asks for, as a chain it owns. Godot enables its core
+	// features through pEnabledFeatures, so the chain is read here and the
+	// features are enabled with Godot's own (where the GPU has them).
+	void *features = nullptr;
+	result = xess_vk.GetRequiredDeviceFeatures(context_driver->instance_get(), physical_device, &features);
+	if (result != XESS_RESULT_SUCCESS) {
+		print_verbose(vformat("XeSS: no Vulkan device features for it (%s).", XeSSLibrary::result_to_string(result)));
+		return;
+	}
+	for (const VkBaseInStructure *feature = (const VkBaseInStructure *)features; feature != nullptr; feature = feature->pNext) {
+		switch (feature->sType) {
+			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2:
+				xess_core_features = ((const VkPhysicalDeviceFeatures2 *)feature)->features;
+				break;
+			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT:
+				xess_wants_mutable_descriptor_type = ((const VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT *)feature)->mutableDescriptorType;
+				break;
+			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES:
+				xess_wants_integer_dot_product = ((const VkPhysicalDeviceShaderIntegerDotProductFeatures *)feature)->shaderIntegerDotProduct;
+				break;
+			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES:
+				xess_wants_integer_dot_product = xess_wants_integer_dot_product || ((const VkPhysicalDeviceVulkan13Features *)feature)->shaderIntegerDotProduct;
+				break;
+			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES:
+			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES:
+				// shaderInt8 and shaderFloat16: Godot enables both where supported.
+				break;
+			default:
+				print_verbose(vformat("XeSS: asks for Vulkan feature structure %d, which Godot does not enable.", int(feature->sType)));
+				break;
+		}
+	}
+	xess_wanted = true;
+}
+
+bool RenderingDeviceDriverVulkan::_xess_is_supported() {
+	if (xess_support >= 0) {
+		return xess_support == 1;
+	}
+	xess_support = 0;
+	if (!xess_wanted) {
+		return false;
+	}
+	for (const CharString &name : xess_device_extensions) {
+		if (!enabled_device_extension_names.has(name)) {
+			print_verbose(vformat("XeSS is not available with Vulkan: the device lacks %s.", String::utf8(name)));
+			return false;
+		}
+	}
+
+	// A context loads the implementation for this GPU, and fails where XeSS
+	// cannot run.
+	XeSSLibrary &lib = XeSSLibrary::get();
+	xess_context_handle_t context = nullptr;
+	xess_result_t result = xess_vk.CreateContext(context_driver->instance_get(), physical_device, vk_device, &context);
+	if (result != XESS_RESULT_SUCCESS) {
+		print_verbose(vformat("XeSS is not available on this GPU with Vulkan (%s).", XeSSLibrary::result_to_string(result)));
+		return false;
+	}
+	if (lib.IsOptimalDriver(context) == XESS_RESULT_WARNING_OLD_DRIVER) {
+		WARN_PRINT("XeSS: the GPU driver is older than XeSS recommends; a newer driver gives better quality and speed.");
+	}
+	lib.DestroyContext(context);
+	print_verbose(vformat("XeSS %s is available on Vulkan.", lib.get_version_string()));
+	xess_support = 1;
+	return true;
+}
+
+void *RenderingDeviceDriverVulkan::xess_context_create(const XeSSContextCreateInfo &p_info) {
+	ERR_FAIL_COND_V(!_xess_is_supported(), nullptr);
+	XeSSLibrary &lib = XeSSLibrary::get();
+
+	xess_context_handle_t context = nullptr;
+	xess_result_t result = xess_vk.CreateContext(context_driver->instance_get(), physical_device, vk_device, &context);
+	ERR_FAIL_COND_V_MSG(result != XESS_RESULT_SUCCESS, nullptr, vformat("XeSS: creating a context failed (%s).", XeSSLibrary::result_to_string(result)));
+	lib.SetLoggingCallback(context, XESS_LOGGING_LEVEL_WARNING, XeSSLibrary::log_callback);
+
+	xess_vk_init_params_t params = {};
+	params.outputResolution = { uint32_t(p_info.output_size.width), uint32_t(p_info.output_size.height) };
+	params.qualitySetting = xess_quality_settings_t(p_info.quality);
+	params.initFlags = p_info.init_flags;
+	result = xess_vk.Init(context, &params);
+	if (result != XESS_RESULT_SUCCESS) {
+		lib.DestroyContext(context);
+		ERR_FAIL_V_MSG(nullptr, vformat("XeSS: initializing a %dx%d context failed (%s).", p_info.output_size.width, p_info.output_size.height, XeSSLibrary::result_to_string(result)));
+	}
+	return context;
+}
+
+void RenderingDeviceDriverVulkan::xess_context_free(void *p_context) {
+	XeSSLibrary::get().DestroyContext(xess_context_handle_t(p_context));
+}
+
+void RenderingDeviceDriverVulkan::command_xess_execute(CommandBufferID p_cmd_buffer, void *p_context, const XeSSExecuteInfo &p_info) {
+	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
+	// XeSS cannot ask Vulkan about an image: it takes the view, its range and size.
+	auto image_view = [](TextureID p_texture) {
+		const TextureInfo *tex_info = (const TextureInfo *)p_texture.id;
+		xess_vk_image_view_info info = {};
+		info.imageView = tex_info->vk_view;
+		info.image = tex_info->vk_view_create_info.image;
+		info.subresourceRange = tex_info->vk_view_create_info.subresourceRange;
+		info.format = tex_info->vk_view_create_info.format;
+		info.width = MAX(1u, tex_info->vk_create_info.extent.width >> info.subresourceRange.baseMipLevel);
+		info.height = MAX(1u, tex_info->vk_create_info.extent.height >> info.subresourceRange.baseMipLevel);
+		return info;
+	};
+	xess_context_handle_t context = xess_context_handle_t(p_context);
+	XeSSLibrary::get().SetVelocityScale(context, p_info.velocity_scale.x, p_info.velocity_scale.y);
+
+	xess_vk_execute_params_t params = {};
+	params.colorTexture = image_view(p_info.color);
+	params.velocityTexture = image_view(p_info.velocity);
+	params.depthTexture = image_view(p_info.depth);
+	params.outputTexture = image_view(p_info.output);
+	params.jitterOffsetX = p_info.jitter.x;
+	params.jitterOffsetY = p_info.jitter.y;
+	params.exposureScale = p_info.exposure_scale;
+	params.resetHistory = p_info.reset ? 1 : 0;
+	params.inputWidth = uint32_t(p_info.input_size.width);
+	params.inputHeight = uint32_t(p_info.input_size.height);
+	xess_result_t result = xess_vk.Execute(context, command_buffer->vk_command_buffer, &params);
+	if (result != XESS_RESULT_SUCCESS) {
+		ERR_PRINT_ONCE(vformat("XeSS: recording the upscale failed (%s).", XeSSLibrary::result_to_string(result)));
+	}
+}
+
+#endif // XESS_ENABLED
+
+/**************/
+/**** DLSS ****/
+/**************/
+
+#ifdef DLSS_ENABLED
+
+bool RenderingDeviceDriverVulkan::command_dlss_evaluate(CommandBufferID p_cmd_buffer, void *&r_feature, const DLSSEvaluateInfo &p_info) {
+	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
+	// NGX takes the image, a view of it, its format and size.
+	auto ngx_image = [](TextureID p_texture, Size2i p_size) {
+		const TextureInfo *tex_info = (const TextureInfo *)p_texture.id;
+		VkFormat format = tex_info->vk_view_create_info.format;
+		bool depth = format == VK_FORMAT_D16_UNORM || format == VK_FORMAT_X8_D24_UNORM_PACK32 || format == VK_FORMAT_D32_SFLOAT ||
+				format == VK_FORMAT_D16_UNORM_S8_UINT || format == VK_FORMAT_D24_UNORM_S8_UINT || format == VK_FORMAT_D32_SFLOAT_S8_UINT;
+		NGXBridgeImage image = {};
+		image.resource = (uint64_t)tex_info->vk_view_create_info.image;
+		image.view = (uint64_t)tex_info->vk_view;
+		image.format = format;
+		image.aspect = depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+		image.base_layer = tex_info->vk_view_create_info.subresourceRange.baseArrayLayer;
+		image.width = p_size.width;
+		image.height = p_size.height;
+		return image;
+	};
+
+	NGXBridgeDLSS params = {};
+	params.color = ngx_image(p_info.color, p_info.render_size);
+	params.depth = ngx_image(p_info.depth, p_info.render_size);
+	params.motion = ngx_image(p_info.motion, p_info.render_size);
+	params.output = ngx_image(p_info.output, p_info.output_size);
+	params.render_width = p_info.render_size.width;
+	params.render_height = p_info.render_size.height;
+	params.output_width = p_info.output_size.width;
+	params.output_height = p_info.output_size.height;
+	params.jitter_x = p_info.jitter.x;
+	params.jitter_y = p_info.jitter.y;
+	// Godot's motion vectors are in UV units; DLSS wants render pixels.
+	params.motion_scale_x = float(p_info.render_size.width);
+	params.motion_scale_y = float(p_info.render_size.height);
+	params.frame_time_ms = p_info.frame_time_ms;
+	params.reset = p_info.reset ? 1 : 0;
+	return NGXLibrary::evaluate_dlss(command_buffer->vk_command_buffer, r_feature, params);
+}
+
+#endif // DLSS_ENABLED
+
 /********************/
 /**** SUBMISSION ****/
 /********************/
@@ -7502,6 +7812,12 @@ bool RenderingDeviceDriverVulkan::has_feature(Features p_feature) {
 			return acceleration_structure_capabilities.acceleration_structure_support && ray_query_support;
 		case SUPPORTS_RAYTRACING_PIPELINE:
 			return acceleration_structure_capabilities.acceleration_structure_support && raytracing_capabilities.raytracing_pipeline_support;
+		case SUPPORTS_DLSS:
+#ifdef DLSS_ENABLED
+			return NGXLibrary::is_dlss_available(vk_device);
+#else
+			return false;
+#endif
 		case SUPPORTS_HDR_OUTPUT:
 #if defined(WINDOWS_ENABLED)
 			// When using a Vulkan swapchain on Windows, some configurations
@@ -7516,6 +7832,10 @@ bool RenderingDeviceDriverVulkan::has_feature(Features p_feature) {
 #endif // defined(WINDOWS_ENABLED)
 		case SUPPORTS_GPU_MAPPABLE_BUFFER:
 			return device_local_host_visible_host_coherent_memory_support;
+#ifdef XESS_ENABLED
+		case SUPPORTS_XESS:
+			return _xess_is_supported();
+#endif
 		default:
 			return false;
 	}
@@ -7600,6 +7920,9 @@ RenderingDeviceDriverVulkan::~RenderingDeviceDriverVulkan() {
 	}
 
 	if (vk_device != VK_NULL_HANDLE) {
+#ifdef DLSS_ENABLED
+		NGXLibrary::finalize(vk_device);
+#endif
 		vkDestroyDevice(vk_device, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_DEVICE));
 	}
 }

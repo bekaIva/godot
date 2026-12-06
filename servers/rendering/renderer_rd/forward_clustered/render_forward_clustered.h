@@ -33,6 +33,7 @@
 #include "core/templates/paged_allocator.h"
 #include "servers/rendering/multi_uma_buffer.h"
 #include "servers/rendering/renderer_rd/cluster_builder_rd.h"
+#include "servers/rendering/renderer_rd/effects/dlss.h"
 #include "servers/rendering/renderer_rd/effects/fsr2.h"
 #include "servers/rendering/renderer_rd/effects/motion_vectors_store.h"
 #include "servers/rendering/renderer_rd/effects/ss_effects.h"
@@ -44,6 +45,9 @@
 
 #ifdef METAL_ENABLED
 #include "servers/rendering/renderer_rd/effects/metal_fx.h"
+#endif
+#ifdef XESS_ENABLED
+#include "servers/rendering/renderer_rd/effects/xess.h"
 #endif
 
 #define RB_SCOPE_FORWARD_CLUSTERED SNAME("forward_clustered")
@@ -96,8 +100,15 @@ public:
 	private:
 		RenderSceneBuffersRD *render_buffers = nullptr;
 		RendererRD::FSR2Context *fsr2_context = nullptr;
+#ifdef DLSS_ENABLED
+		RendererRD::DLSSContext *dlss_context = nullptr;
+#endif
 #ifdef METAL_MFXTEMPORAL_ENABLED
 		RendererRD::MFXTemporalContext *mfx_temporal_context = nullptr;
+#endif
+#ifdef XESS_ENABLED
+		RendererRD::XeSSEffect *xess_effect = nullptr;
+		RendererRD::XeSSContext *xess_context = nullptr;
 #endif
 
 	public:
@@ -146,9 +157,19 @@ public:
 		void ensure_fsr2(RendererRD::FSR2Effect *p_effect);
 		RendererRD::FSR2Context *get_fsr2_context() const { return fsr2_context; }
 
+#ifdef DLSS_ENABLED
+		void ensure_dlss(RendererRD::DLSSEffect *p_effect);
+		RendererRD::DLSSContext *get_dlss_context() const { return dlss_context; }
+#endif
+
 #ifdef METAL_MFXTEMPORAL_ENABLED
 		bool ensure_mfx_temporal(RendererRD::MFXTemporalEffect *p_effect);
 		RendererRD::MFXTemporalContext *get_mfx_temporal_context() const { return mfx_temporal_context; }
+#endif
+
+#ifdef XESS_ENABLED
+		void ensure_xess(RendererRD::XeSSEffect *p_effect);
+		RendererRD::XeSSContext *get_xess_context() const { return xess_context; }
 #endif
 
 		RID get_color_only_fb();
@@ -768,7 +789,13 @@ private:
 #ifdef METAL_MFXTEMPORAL_ENABLED
 	RendererRD::MFXTemporalEffect *mfx_temporal_effect = nullptr;
 #endif
+#ifdef XESS_ENABLED
+	RendererRD::XeSSEffect *xess_effect = nullptr;
+#endif
 	RendererRD::MotionVectorsStore *motion_vectors_store = nullptr;
+#ifdef DLSS_ENABLED
+	RendererRD::DLSSEffect *dlss_effect = nullptr; // Only when the GPU has DLSS.
+#endif
 
 	/* Cluster builder */
 

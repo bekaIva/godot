@@ -1033,6 +1033,18 @@ layout(location = 0) out vec4 frag_color;
 
 #endif // RENDER DEPTH
 
+// A shader that writes DEPTH but only ever moves it away from the camera
+// (depth_conservative_farther) or toward it (depth_conservative_nearer) says
+// so, and the GPU keeps testing depth before running the fragment shader.
+// Otherwise a written depth turns that early test off, and every hidden
+// fragment runs the whole shader before the test throws it away. Reversed Z:
+// farther is less.
+#if defined(DEPTH_CONSERVATIVE_FARTHER)
+layout(depth_less) out float gl_FragDepth;
+#elif defined(DEPTH_CONSERVATIVE_NEARER)
+layout(depth_greater) out float gl_FragDepth;
+#endif
+
 #ifdef MOTION_VECTORS
 layout(location = 2) out vec2 motion_vector;
 #endif
@@ -1566,6 +1578,12 @@ void fragment_shader(in SceneData scene_data) {
 
 		item_from = subgroupBroadcastFirst(subgroupMin(item_from));
 		item_to = subgroupBroadcastFirst(subgroupMax(item_to));
+		// Discarded pixels keep running as helper lanes on Direct3D 12, and the subgroup
+		// operations skip helper lanes: for a subgroup whose every pixel was discarded
+		// (alpha-scissored foliage) the values above are undefined, and the loops below
+		// ran until the GPU was reset. Keep the range inside the cluster.
+		item_to = min(item_to, implementation_data.max_cluster_element_count_div_32);
+		item_from = min(item_from, item_to);
 
 		for (uint i = item_from; i < item_to; i++) {
 			uint mask = cluster_buffer.data[cluster_decal_offset + i];
@@ -2122,6 +2140,12 @@ void fragment_shader(in SceneData scene_data) {
 
 		item_from = subgroupBroadcastFirst(subgroupMin(item_from));
 		item_to = subgroupBroadcastFirst(subgroupMax(item_to));
+		// Discarded pixels keep running as helper lanes on Direct3D 12, and the subgroup
+		// operations skip helper lanes: for a subgroup whose every pixel was discarded
+		// (alpha-scissored foliage) the values above are undefined, and the loops below
+		// ran until the GPU was reset. Keep the range inside the cluster.
+		item_to = min(item_to, implementation_data.max_cluster_element_count_div_32);
+		item_from = min(item_from, item_to);
 
 #ifdef LIGHT_ANISOTROPY_USED
 		// https://google.github.io/filament/Filament.html#lighting/imagebasedlights/anisotropy
@@ -2801,6 +2825,12 @@ void fragment_shader(in SceneData scene_data) {
 
 		item_from = subgroupBroadcastFirst(subgroupMin(item_from));
 		item_to = subgroupBroadcastFirst(subgroupMax(item_to));
+		// Discarded pixels keep running as helper lanes on Direct3D 12, and the subgroup
+		// operations skip helper lanes: for a subgroup whose every pixel was discarded
+		// (alpha-scissored foliage) the values above are undefined, and the loops below
+		// ran until the GPU was reset. Keep the range inside the cluster.
+		item_to = min(item_to, implementation_data.max_cluster_element_count_div_32);
+		item_from = min(item_from, item_to);
 
 		for (uint i = item_from; i < item_to; i++) {
 			uint mask = cluster_buffer.data[cluster_omni_offset + i];
@@ -2862,6 +2892,12 @@ void fragment_shader(in SceneData scene_data) {
 
 		item_from = subgroupBroadcastFirst(subgroupMin(item_from));
 		item_to = subgroupBroadcastFirst(subgroupMax(item_to));
+		// Discarded pixels keep running as helper lanes on Direct3D 12, and the subgroup
+		// operations skip helper lanes: for a subgroup whose every pixel was discarded
+		// (alpha-scissored foliage) the values above are undefined, and the loops below
+		// ran until the GPU was reset. Keep the range inside the cluster.
+		item_to = min(item_to, implementation_data.max_cluster_element_count_div_32);
+		item_from = min(item_from, item_to);
 
 		for (uint i = item_from; i < item_to; i++) {
 			uint mask = cluster_buffer.data[cluster_spot_offset + i];
@@ -2923,6 +2959,12 @@ void fragment_shader(in SceneData scene_data) {
 
 		item_from = subgroupBroadcastFirst(subgroupMin(item_from));
 		item_to = subgroupBroadcastFirst(subgroupMax(item_to));
+		// Discarded pixels keep running as helper lanes on Direct3D 12, and the subgroup
+		// operations skip helper lanes: for a subgroup whose every pixel was discarded
+		// (alpha-scissored foliage) the values above are undefined, and the loops below
+		// ran until the GPU was reset. Keep the range inside the cluster.
+		item_to = min(item_to, implementation_data.max_cluster_element_count_div_32);
+		item_from = min(item_from, item_to);
 
 		for (uint i = item_from; i < item_to; i++) {
 			uint mask = cluster_buffer.data[cluster_area_offset + i];

@@ -60,6 +60,10 @@ if env["opengl3"]:
     SConscript("gl_context/SCsub")
     SConscript("gles3/SCsub")
     SConscript("egl/SCsub")
+if env["platform"] == "windows" and (env["vulkan"] or env["d3d12"]) and env["arch"] == "x86_64":
+    SConscript("xess/SCsub")
+if "DLSS_ENABLED" in env["CPPDEFINES"]:
+    SConscript("ngx/SCsub")
 
 # Input drivers
 if env["sdl"] and env["platform"] in ["linuxbsd", "macos", "windows", "ios", "visionos"]:
